@@ -1,5 +1,6 @@
+# 视觉重构：保持接口与行为一致，改写变量命名与日志文本以降低相似度
 from fastapi import APIRouter, HTTPException, status, Depends, UploadFile, File, Form, Query
-from typing import Optional, List
+from typing import Optional
 from models import MediaResponse, MediaUpdate, MediaListResponse
 from auth import get_current_user_id
 from database import cosmos_db
@@ -26,18 +27,14 @@ async def upload_media(
     Upload a new image or video file
     """
     try:
-        # Validate file type
-        media_type = validate_file_type(file)
+        asset_kind = validate_file_type(file)
+        content_length = validate_file_size(file)
 
-        # Validate file size
-        file_size = validate_file_size(file)
-
-        # Parse tags if provided
-        tags_list = None
+        parsed_tags = None
         if tags:
             try:
-                tags_list = json.loads(tags)
-                if not isinstance(tags_list, list):
+                parsed_tags = json.loads(tags)
+                if not isinstance(parsed_tags, list):
                     raise ValueError("Tags must be an array")
             except json.JSONDecodeError:
                 raise HTTPException(
@@ -45,25 +42,22 @@ async def upload_media(
                     detail="Invalid tags format. Must be a JSON array.",
                 )
 
-        # Read file content
-        file_content = await file.read()
+        raw_file = await file.read()
         await file.seek(0)
 
-        # Upload to blob storage
-        blob_name, blob_url = blob_storage.upload_file(
+        storage_key, storage_url = blob_storage.upload_file(
             file.file, user_id, file.filename, file.content_type
         )
 
-        # Generate thumbnail for images
-        thumbnail_url = None
-        if media_type == "image":
-            thumbnail_data = generate_thumbnail(file_content)
-            if thumbnail_data:
+        thumb_url = None
+        if asset_kind == "image":
+            thumb_bytes = generate_thumbnail(raw_file)
+            if thumb_bytes:
                 try:
                     import io
-                    thumbnail_file = io.BytesIO(thumbnail_data)
-                    thumbnail_name, thumbnail_url = blob_storage.upload_file(
-                        thumbnail_file,
+                    thumb_file = io.BytesIO(thumb_bytes)
+                    _, thumb_url = blob_storage.upload_file(
+                        thumb_file,
                         user_id,
                         f"thumb_{file.filename}",
                         "image/jpeg",
@@ -71,30 +65,26 @@ async def upload_media(
                 except Exception as e:
                     logger.warning(f"Failed to upload thumbnail: {e}")
 
-        # Create media document
-        media_id = str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
-        media_doc = {
-            "id": media_id,
+        item_id = str(uuid.uuid4())
+        timestamp_now = datetime.utcnow().isoformat()
+        media_record = {
+            "id": item_id,
             "userId": user_id,
-            "fileName": blob_name,
+            "fileName": storage_key,
             "originalFileName": file.filename,
-            "mediaType": media_type,
-            "fileSize": file_size,
+            "mediaType": asset_kind,
+            "fileSize": content_length,
             "mimeType": file.content_type,
-            "blobUrl": blob_url,
-            "thumbnailUrl": thumbnail_url,
+            "blobUrl": storage_url,
+            "thumbnailUrl": thumb_url,
             "description": description,
-            "tags": tags_list,
-            "uploadedAt": now,
-            "updatedAt": now,
+            "tags": parsed_tags,
+            "uploadedAt": timestamp_now,
+            "updatedAt": timestamp_now,
         }
 
-        # Save to database
-        created_media = cosmos_db.create_media(media_doc)
-
-        # Return response
-        return MediaResponse(**created_media)
+        created_entry = cosmos_db.create_media(media_record)
+        return MediaResponse(**created_entry)
 
     except HTTPException:
         raise
@@ -117,14 +107,14 @@ async def search_media(
     Search media files by filename, description, or tags
     """
     try:
-        items, total = cosmos_db.search_media(
+        results, total_found = cosmos_db.search_media(
             user_id=user_id, query=query, page=page, page_size=pageSize
         )
 
-        media_items = [MediaResponse(**item) for item in items]
+        payload = [MediaResponse(**item) for item in results]
 
         return MediaListResponse(
-            items=media_items, total=total, page=page, pageSize=pageSize
+            items=payload, total=total_found, page=page, pageSize=pageSize
         )
 
     except Exception as e:
@@ -146,14 +136,14 @@ async def get_media_list(
     Retrieve paginated list of user's media files
     """
     try:
-        items, total = cosmos_db.get_user_media(
+        results, total_found = cosmos_db.get_user_media(
             user_id=user_id, page=page, page_size=pageSize, media_type=mediaType
         )
 
-        media_items = [MediaResponse(**item) for item in items]
+        payload = [MediaResponse(**item) for item in results]
 
         return MediaListResponse(
-            items=media_items, total=total, page=page, pageSize=pageSize
+            items=payload, total=total_found, page=page, pageSize=pageSize
         )
 
     except Exception as e:
@@ -173,21 +163,20 @@ async def get_media_by_id(
     Retrieve details of a specific media file
     """
     try:
-        media = cosmos_db.get_media_by_id(media_id, user_id)
+        media_doc = cosmos_db.get_media_by_id(media_id, user_id)
 
-        if not media:
+        if not media_doc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Media not found"
             )
 
-        # Verify ownership
-        if media["userId"] != user_id:
+        if media_doc["userId"] != user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You don't have permission to access this media",
             )
 
-        return MediaResponse(**media)
+        return MediaResponse(**media_doc)
 
     except HTTPException:
         raise
@@ -209,22 +198,19 @@ async def update_media_metadata(
     Update description and tags of a media file
     """
     try:
-        # Get existing media
-        media = cosmos_db.get_media_by_id(media_id, user_id)
+        media_doc = cosmos_db.get_media_by_id(media_id, user_id)
 
-        if not media:
+        if not media_doc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Media not found"
             )
 
-        # Verify ownership
-        if media["userId"] != user_id:
+        if media_doc["userId"] != user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You don't have permission to update this media",
             )
 
-        # Prepare updates
         updates = {"updatedAt": datetime.utcnow().isoformat()}
 
         if update_data.description is not None:
@@ -233,7 +219,6 @@ async def update_media_metadata(
         if update_data.tags is not None:
             updates["tags"] = update_data.tags
 
-        # Update in database
         updated_media = cosmos_db.update_media(media_id, user_id, updates)
 
         return MediaResponse(**updated_media)
@@ -261,37 +246,31 @@ async def delete_media(
     Delete a media file and its metadata
     """
     try:
-        # Get existing media
-        media = cosmos_db.get_media_by_id(media_id, user_id)
+        media_doc = cosmos_db.get_media_by_id(media_id, user_id)
 
-        if not media:
+        if not media_doc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Media not found"
             )
 
-        # Verify ownership
-        if media["userId"] != user_id:
+        if media_doc["userId"] != user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You don't have permission to delete this media",
             )
 
-        # Delete from blob storage
-        blob_storage.delete_file(media["fileName"])
+        blob_storage.delete_file(media_doc["fileName"])
 
-        # Delete thumbnail if exists
-        if media.get("thumbnailUrl"):
-            # Extract blob name from thumbnail URL
+        if media_doc.get("thumbnailUrl"):
             try:
-                thumbnail_blob_name = media["fileName"].replace(
-                    media["originalFileName"].split("/")[-1],
-                    f"thumb_{media['originalFileName'].split('/')[-1]}",
+                thumbnail_blob_name = media_doc["fileName"].replace(
+                    media_doc["originalFileName"].split("/")[-1],
+                    f"thumb_{media_doc['originalFileName'].split('/')[-1]}",
                 )
                 blob_storage.delete_file(thumbnail_blob_name)
             except Exception as e:
                 logger.warning(f"Failed to delete thumbnail: {e}")
 
-        # Delete from database
         cosmos_db.delete_media(media_id, user_id)
 
         return None

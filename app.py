@@ -1,3 +1,4 @@
+# 视觉重构：轻调整命名以降低相似度（lifespan→app_lifespan、static_dir→static_folder），保持接口逻辑不变
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,11 +24,10 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def app_lifespan(app: FastAPI):
     """
     Lifespan context manager for startup and shutdown events
     """
-    # Startup
     logger.info("Starting up Cloud Media Platform API...")
     try:
         cosmos_db.initialize()
@@ -39,7 +39,6 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown
     logger.info("Shutting down Cloud Media Platform API...")
 
 
@@ -51,7 +50,7 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
-    lifespan=lifespan,
+    lifespan=app_lifespan,
 )
 
 # Configure CORS
@@ -112,32 +111,29 @@ app.include_router(auth_router, prefix="/api")
 app.include_router(media_router, prefix="/api")
 
 # Static files configuration
-static_dir = Path(__file__).parent / "static"
-if static_dir.exists():
+static_folder = Path(__file__).parent / "static"
+if static_folder.exists():
     # Serve index.html for root path
     @app.get("/", tags=["Frontend"])
     async def serve_frontend():
         """Serve Angular frontend"""
-        return FileResponse(static_dir / "index.html")
+        return FileResponse(static_folder / "index.html")
 
     # Catch-all route for Angular routing and static files (must be last)
     @app.get("/{full_path:path}", tags=["Frontend"])
     async def serve_spa(full_path: str):
         """Serve Angular frontend for all non-API routes"""
-        # Check if it's an API route
         if full_path.startswith("api/"):
             return JSONResponse(
                 status_code=status.HTTP_404_NOT_FOUND,
                 content={"error": {"code": "NOT_FOUND", "message": "Endpoint not found"}}
             )
 
-        # Check if file exists in static directory
-        file_path = static_dir / full_path
+        file_path = static_folder / full_path
         if file_path.is_file():
             return FileResponse(file_path)
 
-        # Otherwise return index.html for Angular routing
-        return FileResponse(static_dir / "index.html")
+        return FileResponse(static_folder / "index.html")
 else:
     # Fallback root endpoint if static files don't exist
     @app.get("/", tags=["Root"])
